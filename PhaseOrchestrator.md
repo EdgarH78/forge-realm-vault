@@ -9,8 +9,8 @@ Tags: #map-forge #phase-state-machine #superseded #atlasforge
 
 ## What replaced it
 - The rigid `{name, progressStart, progressEnd, run}` phase **sequence** (fixed at the call site, no replan — the rigid counterpart to [[DeepAgent]]) is now the **deterministic workflow** code itself: `mapForgeParentWorkflow` and its child workflows encode the order, and Temporal **replays** them for durability ([[Temporal]]). The canonical chain (topology → layout → top-down-reference → compile → eval → validate → commit) survives as workflow structure + activities.
-- **Progress dual-publish** (Pub/Sub SSE + a `generation_events` DB row, same `{source, traceId, generationId, …}` envelope) is now the `publishEvent` activity; the phase transition is the system-of-record `updatePhase`. The DB write is still the truth, Pub/Sub still the liveness signal ([[PubSub-Topology]]).
+- **Progress dual-publish** (Pub/Sub SSE + a `generation_events` DB row, same `{source, traceId, generationId, …}` envelope) is now the `publishEvent` activity — **Pub/Sub only**: the orchestrator writes no `generation_events` rows (`MapForgeRepositoryPostgres.appendEvent` has no orchestrator caller). The DB truth is the generation's phase/status: `updatePhase` (`plan_approved` in `persistApprovedPlan`, `completed` in `commitMap`) and `failGeneration`. Pub/Sub is still the liveness signal ([[PubSub-Topology]]).
 - **`InsufficientCreditsError` graceful handling** is now an `error` event with `code: INSUFFICIENT_CREDITS` / `CREDITS_EXHAUSTED` emitted from the workflow.
-- **First-failure bail (sequential, no rollback)** is Temporal's native activity-failure → workflow-failure propagation with bounded retries; surviving artifacts still persist, and re-approve still regenerates from the latest planning contract.
+- **First-failure bail (sequential, no rollback)** is Temporal's native activity-failure → workflow-failure propagation with bounded retries; surviving artifacts still persist. `approve` is a one-shot signal into the running workflow; there is no re-approve regeneration path.
 
 The contracts that govern the replacement are [[Temporal-Workflow-Activity-Boundary]].

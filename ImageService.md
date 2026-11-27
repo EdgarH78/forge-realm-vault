@@ -1,22 +1,24 @@
 ---
-Summary: The .NET 8 stateless image-processing microservice on port 5100. Phase 8 D-02 made it processing-only: `POST /api/process` runs the chroma-key background-removal pipeline (+ deterministic bbox-crop), denoise, resize, and WebP encoding. SAM (AI-detection) removal was deleted 2026-08-03 — removal is chroma-key only, with no default (unresolvable requests → HTTP 422). JWT-validated with the same HS256 secret as [[API-Service]], [[Worker-Service]], and [[RenderService]]. CPU-bound; no database; same input → same output (pure pixel ops, no model inference).
-Tags: #service #image-service #dotnet #processing #atlasforge
+Summary: **RETIRED** (retire-worker-and-image-service PR-4): `apps/image-service/`, `Dockerfile.image-service`, its Cloud Build steps, compose service, CI job and pre-commit step are deleted; [[ImageProcessing]] replaces it in process. The prod `atlasforge-image-service` Cloud Run service stays until the refactor's teardown. The rest of this note is history. Was: the .NET 8 stateless image-processing microservice on port 5100. Phase 8 D-02 made it processing-only: `POST /api/process` runs the chroma-key background-removal pipeline (+ deterministic bbox-crop), resize, and WebP encoding. SAM (AI-detection) removal was deleted 2026-08-03 — removal is chroma-key only, with no default (unresolvable requests → HTTP 422). JWT-validated with the same HS256 secret as [[API-Service]], [[Worker-Service]], and [[Orchestrator-Service]]. CPU-bound; no database; same input → same output (pure pixel ops, no model inference).
+Tags: #service #image-service #dotnet #processing #retired #atlasforge
 ---
 
 # ImageService
 
+> **Retired.** Deleted from the repo in retire-worker-and-image-service PR-4, along with its last callers: the asset-reprocess path (`POST /api/assets/:id/reprocess`, the worker's `AssetReprocessHandler`, the `atlas-asset-reprocess-*` provisioning), `ImageServiceProcessingClient`, `GeminiVisionBoundingBoxClient`, and the `bbox-crop` method and `boundingBox` field in prompt-store `ProcessingOptions`. AI-generated images are post-processed by [[ImageProcessing]] in [[Orchestrator-Service]]. The audit vocabulary key `imageService` (`'image-service'`) stays because stored audit rows carry it. Everything below describes the service as it was, and is kept because [[ImageProcessing]] cites its measured rationale.
+
 ## Stack & shape
 
-`apps/image-service/` is a .NET 8 ASP.NET Core app — `mcr.microsoft.com/dotnet/aspnet:8.0` base image, `Dockerfile.image-service` build. Stack:
+`apps/image-service/` is a .NET 8 ASP.NET Core app — `mcr.microsoft.com/dotnet/aspnet:8.0-jammy` base image, `Dockerfile.image-service` build. Stack:
 
-- **SixLabors.ImageSharp** + `ImageSharp.Formats.Webp` — pixel ops + encoding.
+- **SixLabors.ImageSharp** 3.1.8 — pixel ops + encoding (WebP encoder is built in).
 - **Microsoft.AspNetCore.Authentication.JwtBearer** — HS256 token validation.
 
-No ML model is loaded (the SAM/ONNX model-builder Docker stage and MobileSAM/SAM-2 checkpoints were deleted 2026-08-03). Port 5100. `/health` returns 200 immediately — pure CPU pixel service, no model warm-up; container healthcheck `curl -f http://localhost:5100/health` gates the [[Worker-Service]]'s `depends_on`.
+No ML model is loaded (the SAM/ONNX model-builder Docker stage and MobileSAM/SAM-2 checkpoints were deleted 2026-08-03). `ImageService.csproj` still references `Microsoft.ML.OnnxRuntime` and `OpenCvSharp4` (SAM-era comments), but no `.cs` file uses them — dead package refs. Port 5100 (`ASPNETCORE_URLS`). `/health` (`MapHealthChecks`, anonymous) returns 200 immediately — pure CPU pixel service, no model warm-up; container healthcheck `curl -f http://localhost:5100/health` gates the `depends_on` of [[Worker-Service]] and [[Orchestrator-Service]].
 
 ## Auth
 
-`Program.cs` configures `AddJwtBearer` with `ValidAlgorithms = ['HmacSha256']`, `ValidIssuer = "forgerealm-auth"`, `ValidateAudience = false`, 30-second `ClockSkew`. The single `JWT_SECRET_CURRENT` env var is shared across [[API-Service]], [[Worker-Service]], [[RenderService]], and this service — cross-service auth is just "we all trust the same HMAC secret". Every controller is `[Authorize]`.
+`Program.cs` configures `AddJwtBearer` with `ValidAlgorithms = ['HmacSha256']`, `ValidIssuer = "forgerealm-auth"`, `ValidateAudience = false`, 30-second `ClockSkew`. The single `JWT_SECRET_CURRENT` env var is shared across [[API-Service]], [[Worker-Service]], [[Orchestrator-Service]], [[RenderService]] (decommissioned), and this service — cross-service auth is just "we all trust the same HMAC secret". Every controller is `[Authorize]`.
 
 `forgerealm-auth` is the only accepted issuer here (the `atlasforge-render` issuer is scope-bounded to [[API-Service]]'s asset-read endpoints; [[ImageService]] never sees those tokens).
 
@@ -25,14 +27,14 @@ No ML model is loaded (the SAM/ONNX model-builder Docker stage and MobileSAM/SAM
 `ImageProcessingController.Process(IFormFile image, [FromForm] string processingOptionsJson)`. Multipart form input:
 
 - `image` — raw bytes (up to 50 MB; raw Gemini outputs can be large).
-- `processingOptionsJson` — a JSON object specifying the pipeline. Common fields: `backgroundRemovalMethod`, `chromaKeyHex`, `tolerance`, `boundingBox?`, `downscaleResolution?`, `softness?`.
+- `processingOptionsJson` — a JSON object (`ProcessImageRequest`) specifying the pipeline. Fields: `removeBackground`, `backgroundRemovalMethod`, `backgroundTargetColor`, `backgroundTolerance`, `boundingBox?`, `resolution?`, `category?`.
 
 The pipeline routes on `backgroundRemovalMethod`:
 
 | Method | Behavior |
 |---|---|
 | `chroma-key` | **Alias only.** Resolves to `chroma-key-flood`; the standalone pixel sweep is deleted. It removed every matching pixel with no connectivity check, which is how it ate asset detail. Accepted so persisted attempts naming it still process. Magenta `#FF00FF` is the production default (zero hue overlap with stone/iron/wood); see [[AgenticImageGenerationPipeline]] §generate. |
-| `chroma-key-flood` | **Discover-then-flood.** Scans the *whole* image for seeds: a pixel seeds a BFS only inside a tight hue window (`SeedHueTolerance` 8 deg), and the flood then expands through the wide window (25 deg) to catch the anti-aliased fringe. The chroma processors auto-detect the background from the image corners and key on the colour **actually measured**, falling back to the supplied `backgroundTargetColor` when detection is inconclusive. The palette snap is *identity only* — it names the chroma family, it is never the key. Keying on the canonical palette hue was a defect (260815): Gemini renders magenta 15-35 deg off 300, so the tight seed window centred on 300 admitted nothing and a uniform, trivially keyable background was reported as a total removal failure. A corner is admitted when it is chromatic AND either snaps tightly (10 deg) to a palette entry or sits within 45 deg of the **assigned** colour; the largest agreeing group of **at least two** corners wins (a lone corner is never a background), ties broken by proximity to the assigned colour — and when the assignment is achromatic there is no anchor, so a tie is *refused* rather than resolved by scan order. Finally the candidate is rejected if it also fills the **centre** patch, within a fixed 25 deg `CentreGuardHueWindow` — wider than corner agreement (10 deg), because the flood reaches a centre that never seeds by expanding out of the adjoining background. That window is deliberately NOT the request's `backgroundTolerance`: that field is a per-caller recall knob (production sends 20 on generate, 45 on reprocess), and at 45 it would equal the assigned-hue anchor, refusing every anchored candidate with any chromatic centre — on reprocess, where no refiner sits behind the residual gate to retry. A safety bound must not move when someone tunes recall. Where a caller sends a tolerance above 25 deg, a centre in the gap can still be flooded; that band is accepted rather than blanket-refusing reprocess. Hue alone cannot tell a background from an asset: under a yellow assignment every timber tone (oak 21 deg from yellow, brass 17 deg, wood 32 deg) sits inside the anchor, and the refiner switches background colour precisely on chroma-leak, the failure wooden assets are most prone to. "Is this colour confined to the border" is independent of hue, so it can refuse what hue cannot. **Known gap:** the centre guard only fires when the asset *also* holds the centre, so timber reaching two or more corners around a distinct centre (a frame around a canvas, a shelf with items) is still admitted. Detection probably cannot close that — a yellow background drifting ~11 deg toward orange lands within 10 deg of oak, where the flood's own window cannot separate them either. The durable fix is upstream: forbid the refiner a chroma that collides with the asset's measured hue. Every refusal names its reason in the log, because refusals cost a generation and are the only evidence for tuning these bounds. Getting any of this wrong floods the asset instead of the background, which nothing downstream detects (see the over-removal note below). |
+| `chroma-key-flood` | **Discover-then-flood.** Scans the *whole* image for seeds: a pixel seeds a BFS only inside a tight hue window (`SeedHueTolerance` 8 deg), and the flood then expands through the wide window (25 deg) to catch the anti-aliased fringe. Before flooding, `ChromaKeyMath.ClassifyBackground` decides from the pixels whether there is a background at all (260823, commit 21efcacf — **replaced four-corner sampling** and the caller-side category gate). It grids the image into ~16px cells, marks a cell FLAT at per-channel stddev <= 6, clusters flat cells (hue when chromatic, RGB when not), and requires the winning surface to OCCUPY the outer ring of cells, not merely touch it. A surface is keyable when it is **anchored** (within 45 deg `AssignedHueTolerance` of the assigned colour, ring share >= 25%) or **unanchored but dominant** (snaps to a supported chroma and holds >= 70% of the ring — Gemini ignoring the requested colour). Three verdicts: `Detected` → key on the colour **actually measured** (the palette snap is identity only, never the key — keying on the canonical hue was the 260815 defect: Gemini renders magenta 15-35 deg off 300, so the 8 deg seed window admitted nothing); `NoBackground` (no flat surface occupies the frame — a full-image texture) → return the image untouched with residual 0, no retry; `Refused` (achromatic assignment, an unkeyable surface >= 70% of the ring, or an **asset collision**: >= 5% of cells are flat non-member cells within the fixed 25 deg `CentreGuardHueWindow` of the background) → fall back to the assigned colour so the failure surfaces through the residual gate. The collision guard replaced the old centre-patch check, which assumed the asset holds the centre (false for off-centre assets and assets with holes). The 25 deg window is deliberately NOT the request's `backgroundTolerance`: that field is a per-caller recall knob (production sends 20 on generate, 45 on reprocess), and a safety bound must not move when someone tunes recall. Every refusal names its reason in the log, because refusals cost a generation and are the only evidence for tuning these bounds. Getting any of this wrong floods the asset instead of the background, which nothing downstream detects (see the over-removal note below). |
 | `bbox-crop` | Crop to the provided bbox without removal; trivial pass-through after framing. Uses the `boundingBox` field (supplied by [[Worker-Service]]'s `GeminiVisionBoundingBoxClient`); the only remaining consumer of that client. |
 
 > **Seeding changed from four-corner to whole-image (this reverses 260502-iyj).**
@@ -47,9 +49,8 @@ The pipeline routes on `backgroundRemovalMethod`:
 > two cases are indistinguishable by connectivity, and the keyed colour is
 > chosen precisely so assets do not contain it.
 >
-> Consequence: the two chroma methods have largely converged. `chroma-key-flood`
-> now differs from `chroma-key` only for pixels in the 8–25 deg fringe band that
-> touch no tight seed.
+> Consequence: the two chroma methods converged completely — `chroma-key` is now
+> an alias that `PostProcessingPipelineFactory` resolves to `chroma-key-flood`.
 >
 > Gating asymmetry worth knowing: chroma-leak (what this fixes) is caught
 > deterministically by `ResidualRatio` -> `isHardReject` (`RESIDUAL_FAIL_WEIGHT
@@ -71,15 +72,14 @@ The pipeline routes on `backgroundRemovalMethod`:
 
 There is **no default method**. `removeBackground:true` with no resolvable method (Decals falls back to `chroma-key`), or a chroma-key method with no `backgroundTargetColor`, throws `PostProcessingValidationException` → **HTTP 422** (`PostProcessingPipelineFactory` + `ImageProcessingController`). This replaced the old silent `else → sam` default when SAM was removed.
 
-Post-removal stages (apply to all methods):
+Post-removal stages (apply to all methods). There is no denoise stage — the pipeline is removal processor (if any) → resize → encode:
 
-1. **Denoise** — small-radius blur to clean alpha edges.
-2. **Resize** — if `downscaleResolution` is set, resize the longest edge to that value preserving aspect (used for the `DOWNSCALE_CATEGORIES` from [[AgenticImageGenerationPipeline]]: walls, objects, doors, windows, tileableobjects, stairs).
-3. **WebP encode** at quality 90 — returned as `image/webp` binary response.
+1. **Resize** (`ResizePostProcessor`) — if `resolution` is set and the longest edge exceeds it, resize the longest edge to that value preserving aspect (used for the `DOWNSCALE_CATEGORIES` in `packages/asset-forge-core/src/backgroundColor.ts`: walls, objects, doors, windows, tileableobjects, stairs).
+2. **WebP encode** — lossless at quality 90 when background removal ran (alpha), lossy at quality 85 otherwise — returned as `image/webp` binary response.
 
 ## POST /api/generate — legacy
 
-`ImageGenerationController` routes on a `Provider` field to one of `OpenAiImageGenerator`, `ReplicateImageGenerator`, `GeminiImageGenerator`, or `StubImageGenerationService`. Phase 8 (260430-lx3) moved active generation to [[Worker-Service]]'s `DirectGeminiImageGenerator`, which calls Gemini 2.5 Flash directly. This endpoint is kept for backwards compatibility with the older asset-forge flow but is **not on the AgenticPipeline hot path**.
+`ImageGenerationController` routes on a `Provider` field to one of `OpenAiImageGenerator`, `ReplicateImageGenerator`, `GeminiImageGenerator`, or `StubImageGenerationService`. Phase 8 (260430-lx3) moved active generation to `DirectGeminiImageGenerator` (now in `packages/image-clients`), which calls Gemini directly; it runs in [[Orchestrator-Service]]'s `generateAndProcess` activity. This endpoint is kept for backwards compatibility with the older asset-forge flow but is **not on the AgenticPipeline hot path**.
 
 ## Statelessness
 
@@ -89,11 +89,8 @@ This is what makes the service trivial to scale. Cloud Run sets concurrency base
 
 ## Callers
 
-- **[[Worker-Service]]** — `ImageServiceProcessingClient` calls `/api/process` after every gen attempt in [[AgenticImageGenerationPipeline]], and on the asset-reprocess path (`AssetReprocessHandler`). Routes per asset category: chroma-key/chroma-key-flood with the chroma bg color (Objects, Decals, etc.); bbox-crop for Walls/Doors, paired with the `GeminiVisionBoundingBoxClient` bbox. Every removeBackground call must carry a chroma method + color (or bbox-crop) — there is no default.
-- **[[API-Service]]** — same client, used during the synchronous `POST /api/assets/:id/reprocess` route to regenerate previews/thumbs without going through Pub/Sub.
-
-The service is never called from the [[UI-Service]] directly. Browser → asset bytes → signed URL → MinIO/GCS; processing is server-side only.
+None (PR-4). History: [[Orchestrator-Service]] stopped calling it in PR-2 (in-process post-processing), [[API-Service]] in PR-3 (reject promotion deleted), and [[Worker-Service]]'s asset reprocess (`AssetReprocessHandler`, with `bbox-crop` for Walls/Doors via `GeminiVisionBoundingBoxClient`) was deleted with the service in PR-4.
 
 ## What this service is NOT
 
-It is **not** the only image-processing surface — [[Worker-Service]] also runs a Node `sharp` pipeline inside `AssetIngestionService` for generating thumb/preview WebPs from uploaded files (no BG removal needed for user uploads). The split: **AI-generated** images go through the .NET image-service for chroma-key removal; **user-uploaded** images go through the worker's sharp for resize-only.
+It is **not** the only image-processing surface — [[Orchestrator-Service]] also runs a Node `sharp` pipeline inside `AssetIngestionService` (the `ingestAsset` activity, moved from [[Worker-Service]] in retire-worker PR-5) for generating thumb/preview WebPs from uploaded files (no BG removal needed for user uploads). The split: **AI-generated** images are chroma-keyed by [[ImageProcessing]] in the orchestrator; **user-uploaded** images go through `ImageProcessorSharp` (now in [[ImageProcessing]]) for resize-only.

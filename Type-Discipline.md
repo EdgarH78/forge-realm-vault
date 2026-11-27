@@ -57,7 +57,7 @@ process(parsed);
 
 - Carrying `unknown` through three or more call frames.
 - `as unknown as X` casts to silence the compiler. Fix the type hierarchy (see [[Architecture-Determinism]] and [[Architecture-Decoupling]] §2 Interface-First). **Production code only** — see §3 "Tests are exempt".
-- **A user-defined type predicate `v is X` whose body cannot actually establish `X`.** Same unsoundness as the cast above, with better camouflage: `as unknown as X` is greppable, a lying guard is not, so it survives an audit the cast would fail. Real example (found 2026-08-09, PR2): `isPolyPathLikeVector(v): v is IPolyPathVector` returned `true` for `v.type === 'annulus'`, but `AnnulusVector` has none of `IPolyPathVector`'s members — so every caller was entitled to call `getVectors()` on something that doesn't have it. It was a relocated `as unknown as` cast that had been laundered into a guard. If a predicate needs to admit a second shape, widen the return type (`v is IPolyPathVector | IAnnulusVector`) and widen the consumers to match; do not let the guard assert something false.
+- **A user-defined type predicate `v is X` whose body cannot actually establish `X`.** Same unsoundness as the cast above, with better camouflage: `as unknown as X` is greppable, a lying guard is not, so it survives an audit the cast would fail. Real example (found 2026-08-09, PR2): `isPolyPathLikeVector(v): v is IPolyPathVector` returned `true` for `v.type === 'annulus'`, but `AnnulusVector` has none of `IPolyPathVector`'s members — so every caller was entitled to call `getVectors()` on something that doesn't have it. It was a relocated `as unknown as` cast that had been laundered into a guard (since removed — annulus got its own `AtlasCanvas.drawAnnulus`, commit 3a04bc53). If a predicate needs to admit a second shape, widen the return type (`v is IPolyPathVector | IAnnulusVector`) and widen the consumers to match; do not let the guard assert something false.
 
 ## 3. No `any`
 
@@ -88,7 +88,7 @@ When you reach for a nullable optional or an `unknown` bag, consider these alter
 - **`Result` / `Either` for failure.** When a function can fail in a domain-meaningful way, return a discriminated `{ ok: true, value } | { ok: false, error }` instead of `T | null` + a throw.
 - **Concrete state variants over `loading: boolean; error: Error | null; data: T | null`.** That three-field shape encodes nine reachable combinations and only four legal ones. A `{ kind: 'idle' } | { kind: 'loading' } | { kind: 'error', error } | { kind: 'data', data }` keeps the state machine honest.
 - **`Partial<T>` is almost always wrong as a function parameter.** Define the actual subset of fields the function reads. `Partial<T>` smuggles the same nullable-everywhere shape `null`/`undefined` would.
-- **Factories over constructors for foundational types.** A factory can enforce invariants (no malformed ids, no zero-length vectors) that a raw constructor cannot. See [[Architecture-Determinism]] §3.
+- **Factories over constructors for foundational types.** A factory can enforce invariants (no malformed ids, no zero-length vectors) that a raw constructor cannot. See [[Architecture-Decoupling]] §8 and [[Architecture-Determinism]].
 
 ## 5. Why this lives in the vault, not the skill catalogue
 

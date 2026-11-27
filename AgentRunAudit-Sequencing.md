@@ -23,7 +23,7 @@ merged.sort((a, b) => a.sequence - b.sequence);   // STABLE (child-stages win ti
 Two consequences that drive everything below:
 
 1. **`sequence` is one shared space per parent.** A child-stage at `sequence: 1` and an action at `sequence: 1` on the *same* parent collide. The stable sort keeps child-stages (pushed first) ahead of actions on a tie, but that tie is a bug smell, not a design — it means two things claimed slot 1.
-2. **Order is `sequence`-only.** There is no `created_at` tiebreak in the child ordering, so wall-clock write order does NOT save you. Concurrent persists that share a sequence are ordered arbitrarily (this is why reject→accept grouping is resolved via `asset_relationships`, not sequence — see [[Review-Capture-Pipeline]]).
+2. **Order is `sequence`-only.** There is no `created_at` tiebreak in the child ordering, so wall-clock write order does NOT save you. Concurrent persists that share a sequence are ordered arbitrarily (this is why the historical reject→accept grouping is resolved via `asset_relationships`, not sequence — see [[Review-Capture-Pipeline]]).
 
 ## The invariant
 
@@ -43,7 +43,7 @@ Equivalently, and easier to check at a glance: **a stage should hold EITHER acti
 
 So `recordAction`'s convenient `MAX+1` fallback lands the *first* action on a stage at `0` — the same slot `startStage`'s default hands the *first* child stage. That is the collision. `nextSequence` on `RootStageHandle` is the pattern that does it right (spans both), but it is only exposed for the root; sub-stages must be coordinated by the workflow itself.
 
-The recorder's own doc comment states the narrower half of the rule: *"a given stage is sequenced by ONE strategy — either every action threads an explicit counter, or every action uses this `MAX+1` fallback. Mixing yields undefined ordering."*
+The recorder's own doc comment states the narrower half of the rule: *"a given stage is sequenced by ONE strategy — either every action threads an explicit counter, or every action uses this MAX+1 fallback. Mixing them under one stageId can collide (the fallback can't see a not-yet-committed explicit value)."* (Its further claims — "the projector sorts by (sequence, created_at)" and "today the two never share a stage" — are stale: the projector sorts by `sequence` only, and the asset-forge generation stage below does mix them, safely, by range.)
 
 ## Worked example — the asset-forge generation stage
 
@@ -51,34 +51,32 @@ The recorder's own doc comment states the narrower half of the rule: *"a given s
 
 ```
 generation
-├─ assess            (llm-call action)        pre-loop, once
-├─ attempt-1         (sub-stage)  ┐
-├─ attempt-2         (sub-stage)  ├ the retry loop
-├─ attempt-N         (sub-stage)  ┘
-├─ persist-accepted  (asset-persist action)   ┐ post-loop
-└─ persist-rejected… (asset-persist actions)  ┘
+├─ assess            (llm-call action)        0   first, once
+├─ attempt-1         (sub-stage)              1   refine + image-gen + background-removal
+├─ extract-facets    (sub-stage)              2   extraction mode only
+└─ asset-persist     (asset-persist action)   2, or 3 after extract-facets
 ```
 
-Three independent writers, coordinated off one workflow-local counter `genChildSeq`:
+Since retire-worker-and-image-service PR-3 the workflow makes one generation, so there is exactly one `attempt-1` stage (kept, rather than putting refine/gen actions directly on `generation`, so assess stays the stage's only `MAX+1` action and the review UI keeps its attempt node) and one persist (no rejected-candidate persists). Three independent writers, coordinated off one workflow-local counter `childSeq` (inside `openAssetAuditTree`):
 
-- **assess** — recorded via the `RecordingAgentRunner` decorator with the `MAX+1` fallback. It is the *only* action on the generation stage before the loop, so it deterministically takes `sequence 0`. The counter reserves slot 0 for it (`genChildSeq` starts at 1).
-- **attempts** — each opens with explicit `sequence: genChildSeq++` → `1 … N`.
-- **persists** — `persistAsset` receives `auditSequenceBase: genChildSeq` (= `N+1`) and threads it into `RecorderAssetAuditSink`'s `startSequence` ctor arg, so its asset-persist actions run `N+1, N+2, …`.
+- **assess** — recorded via the `RecordingAgentRunner` decorator with the `MAX+1` fallback. It is the *only* action on the generation stage before the child stages, so it deterministically takes `sequence 0`. The counter reserves slot 0 for it (`childSeq` starts at 1).
+- **child stages** — `openChildStage` opens each with explicit `sequence: childSeq++`: `attempt-1` → 1, and in extraction mode `extract-facets` → 2; `sequenceBase()` advances past them.
+- **persist** — `persistAsset` receives `auditSequenceBase: audit.sequenceBase()` (= 2, or 3 after a facet-extraction stage) and threads it into `RecorderAssetAuditSink`'s `startSequence` ctor arg, so its asset-persist action takes that slot.
 
-Result: `0, 1..N, N+1..` — three disjoint ranges, strictly ascending, no ties. **Load-bearing fragility:** this is correct *only because* assess is the sole `MAX+1` action on the stage. Add a second pre-loop `recordAction` directly on the generation stage after attempts exist and its `MAX+1` recomputes to `N+1`, silently colliding with the first persist. If a second such action is ever needed, derive the attempt base from the actual pre-loop action count (or promote the shared-counter to a `nextSequence`-style handle) rather than the literal `1`.
+Result: `0, 1(..2), 2|3` — disjoint ranges, strictly ascending, no ties. **Load-bearing fragility:** this is correct *only because* assess is the sole `MAX+1` action on the stage. Add a second `recordAction` directly on the generation stage after a child stage exists and its `MAX+1` recomputes past the stage slots, silently colliding with the persist. If a second such action is ever needed, derive the attempt base from the actual pre-loop action count (or promote the shared-counter to a `nextSequence`-style handle) rather than the literal `1`.
 
 ## The other coordination pattern — keep a stage single-kind
 
 The map-forge parent ([[MapForgeAgent]]) avoids the mixing entirely where it can:
 
-- The **root**'s children (planning stage, level stages, validation stage) are all sub-stages, sequenced off a manual `auditChildSeq++`.
-- The `discovery` sub-stage exists precisely so the `level` stage stays **child-stages-only**: the level's discovery actions (the hero `image-gen` plus the five planning `llm-call`s — extractPalette/planRooms/planFeatures/topology/layout) live under `discovery` instead of directly on `level`, so `level`'s children are all sub-stages and never collide with the room sub-stages. `discovery` itself is action-only (all six via the `MAX+1` fallback, chronological: hero=0, planning=1..5). Wrapping same-kind leaf actions in a sub-stage is the cheap way to satisfy the invariant without hand-coordinating ranges.
+- The **root**'s children (the `planning` / `assets` / `self_eval_and_fix` / `validation` phase stages and the child-workflow-opened `level` stages) are all sub-stages, sequenced off one counter `childSeq` in `createMapForgeAuditTree` (`openPhase` and `nextChildSequence()` both draw from it), seeded from the root's resumed `nextSequence`.
+- The `discovery` sub-stage exists precisely so the `level` stage stays **child-stages-only**: the level's discovery actions (the hero `image-gen` plus the planning `llm-call`s — extractPalette/planRooms/planFeatures/topology/layout — and, on building levels, one `floor-plan-check` per plan attempt, with a re-plan repeating the four planning calls) live under `discovery` (slot 0) instead of directly on `level`, so `level`'s children are all sub-stages and never collide with the room sub-stages (slots 1+). `discovery` itself is action-only, all via the `MAX+1` fallback in chronological order (hero=0, palette=1, …). The `planning` phase is likewise action-only (planner llm-calls + the `stair-zone` action, all `MAX+1`). Wrapping same-kind leaf actions in a sub-stage is the cheap way to satisfy the invariant without hand-coordinating ranges.
 
 Prefer this (a stage holds one kind of child) when the shape allows; reach for the hand-coordinated shared counter (the generation-stage example) only when a stage must hold both.
 
 ## Artifacts are a separate, action-scoped space
 
-`recordArtifact` uses `input.sequence ?? 0`, scoped to one action's input/output payloads — it orders artifacts *within* an action, independent of the stage/action sequence space above. Multi-input actions (e.g. a future map-forge image call with several reference images) must thread explicit per-artifact sequences; single input+output actions can leave them at 0/0 since `direction` disambiguates.
+`recordArtifact` uses `input.sequence ?? 0`, scoped to one action's input/output payloads — it orders artifacts *within* an action, independent of the stage/action sequence space above. Multi-input actions must thread explicit per-artifact sequences — `RecordingAgentRunner` does (prompt=0, image parts 1..N, output last); single input+output actions can leave them at 0/0 since `direction` disambiguates. (`recordImageGenAction` does not thread them: a reference-image call with a wireframe input writes prompt + asset inputs both at 0.)
 
 ## Rules of thumb
 

@@ -1,11 +1,11 @@
 ---
-Summary: How Map Forge and Asset Forge runs get captured for review. **One source:** the auditing decorators (`AuditingLLM`, `AuditingImageGenerator`, `AuditingRenderClient`) wrap the worker's outbound seams and write to the `agent_runtime` audit tree (stages · actions · action_artifacts). `AuditRunContext` (AsyncLocalStorage) tracks the open stage frame so each captured action attributes to the right room/attempt. `AssetPersister` links accepted assets via `recordAuditAssetOutput` (T-B7) and stamps a `verdict` (attempt history) on the artifact metadata; rejected candidates are linked the same way with `accepted=false`. Production Map Forge AND the integration tests both run through this path — the file-capture sibling (`StageManifestWriter` / `writeAttemptArtifacts` / `Capturing*`) was retired in PRs R-3 + R-4 (2026-06). [[Review-Service]] projects the resulting tree as-is into the tree-shaped wire contract the frontend consumes (`projectRunTree` / `projectNodeDetail`); the UI is [[Review-NodeTree-UI]].
+Summary: How Map Forge and Asset Forge runs get captured for review. **One source:** the orchestrator's Temporal workflows open the `agent_runtime` audit tree (stages · actions · action_artifacts) through best-effort audit activities (`startAuditRun` / `startAuditStage` / `endAuditStage`) and thread a serializable `AuditStageRef` into each activity; activities record their own actions against it — `RecordingAgentRunner` (llm-call), `recordImageGenAction` / inline `generateAndProcess` (image-gen, background-removal), `RecorderAssetAuditSink` (asset-persist). All writes go through `RunAuditRecorderPostgres` (`packages/agent-runtime`), which swallows its own failures. `AssetPersister.finalizeAsset` links the accepted asset with a `verdict` (single-pass since retire-worker-and-image-service PR-3: no rejected candidates are linked any more). The worker-side `AuditingLLM` / `AuditingImageGenerator` / `AuditingRenderClient` / `AuditRunContext` (AsyncLocalStorage) decorators were deleted with the worker agent surface (#613, 2026-06), as was the earlier file-capture sibling (R-3 + R-4). [[Review-Service]] projects the resulting tree as-is (`projectRunTree` / `projectNodeDetail`); the UI is [[Review-NodeTree-UI]].
 Tags: #review #tooling #atlasforge #service-architecture #foundational
 ---
 
 # Review Capture Pipeline
 
-The review tool reviews *real* model output, so something has to run the real agent and persist every model decision in a reviewable shape. That "something" is the auditing-decorator pipeline — same code path in production runs and integration tests. This atom documents what gets recorded, how attribution works, and where the audit tree lives.
+The review tool reviews *real* model output, so something has to run the real agent and persist every model decision in a reviewable shape. That "something" is the orchestrator's audit path — the same workflows serve production and the live integration harness (`run-map-forge-integration`). This atom documents what gets recorded, how attribution works, and where the audit tree lives.
 
 ## One source: agent_runtime
 
@@ -13,76 +13,59 @@ Captured runs land in three tables under the `agent_runtime` schema (a separate 
 
 | Table | Shape |
 |-------|-------|
-| `stages` | Tree of generation lifecycle frames: `run` → `phase` → `room` / `attempt`. Each row carries `name`, `stage_type`, `metadata` (`{ levelIndex, roomId, attemptIndex, … }`), status, and parent. |
-| `actions` | Leaf events under a stage: `llm-call`, `image-gen`, `render`, `image-service`, `asset-persist`. Carries `action_type`, `metadata` (`{ promptName, provider, … }`), model/token/cost/latency telemetry. |
+| `stages` | Tree of generation lifecycle frames (`STAGE_TYPE`): `run` → `phase` / `level` → `room` / `attempt` / `generation` / `facet-extraction`. Each row carries `name`, `stage_type`, `metadata` (`{ levelIndex, roomId, attemptIndex, … }`), status, and parent. |
+| `actions` | Leaf events under a stage (`ACTION_TYPE`): `llm-call`, `image-gen`, `background-removal`, `render`, `asset-persist`, `floor-plan-check`, `stair-zone` (`image-service` is still declared). Carries `action_type`, `metadata` (`{ promptName, provider, … }`), model/token/cost/latency telemetry. |
 | `action_artifacts` | Per-action input/output payloads. `kind` ∈ {`text`, `asset`, `json`}; `direction` ∈ {`input`, `output`}; `asset_id` is the soft cross-DB ref to the main `atlasforge.assets` table. |
 
-The `agent_runtime` DB is read-only from the review service ([[Review-Service]] holds the three-pool wiring). [[Architecture-Decoupling]] §3 (repository pattern, artifact handoff): the review service has no dependency on the worker package — the agent_runtime row shapes are the entire contract.
+The `agent_runtime` DB is read-only from the review service ([[Review-Service]] holds the three-pool wiring). [[Architecture-Decoupling]] §3 (repository pattern, artifact handoff): the review service has no dependency on the orchestrator or worker — the agent_runtime row shapes are the entire contract (it keeps its own copy of the `AUDIT_META` keys; producers import `packages/schema/src/domain/audit/auditMetadataKeys.ts`).
 
-## Auditing decorators
+## Recording seams (orchestrator)
 
-Three production decorators wrap the agent's outbound seams. Each wraps a *factory* so the audit context is in scope when the inner client is constructed:
+There is no ambient context: the workflow owns the tree shape and hands each activity an `AuditStageRef {stageId, rootStageId}`; absent ref ⇒ the activity records nothing.
 
-- **`AuditingLLMFactory` / `AuditingLLM`** (`apps/worker/src/agents/audit/AuditingLLM.ts`) — over the LLM seam (`packages/prompt-store/src/types.ts`). Per `chat()` call: one `llm-call` action against the currently-open stage, with the rendered prompt as an input `text` artifact and the raw response as an output `text` artifact (even on failure). `promptName` is read off `rendered.parameters` and stamped on `metadata`.
-- **`AuditingImageGeneratorFactory` / `AuditingImageGenerator`** (`AuditingImageGenerator.ts`) — over the image-gen seam used for hero / concept / top-down generation. Records one `image-gen` action per generation with the rendered prompt as input, model + cost/latency telemetry on the action.
-- **`AuditingRenderClient`** (`AuditingRenderClient.ts`) — over `IRenderClient`. Render snapshots are the one genuinely-new image kind the audit model introduces (everything else is an asset already), so this decorator MINTS an asset: it persists the rendered PNG as a `RenderSnapshot`-category asset (default-excluded from search) via the injected persister, then records a `render` action whose output artifact references that `asset_id`.
+- **Audit activities** (`apps/orchestrator/src/activities/auditActivities.ts`) — `startAuditRun` (open-or-reuse the root via `findRootStage`, carrying the resumed `nextSequence`), `startAuditStage`, `endAuditStage`, `recordAuditAction`, `recordAuditArtifact`. Not idempotency-wrapped; a retry may duplicate a child row (accepted).
+- **`RecordingAgentRunner`** (`activities/agents/RecordingAgentRunner.ts`, built via `wrapAgentRunner`, a no-op without stage + recorder) — one `llm-call` action per `run`/`runText`: input text artifact (system + user prompt), one input `asset` artifact per image part with a `sourceRef`, output text/json; model/tokens/latency; records on failure too. `promptName` comes from the activity's `RecordingAgentCtx` and is stamped as `AUDIT_META.promptName`.
+- **`recordImageGenAction`** (`activities/audit/recordImageGen.ts`) — hero / reference `image-gen` actions (prompt in, persisted asset out). `generateAndProcess` records its `image-gen` + `background-removal` actions inline.
+- **Render** — `render` actions are written by `roomEvalWorkflow` (the `renderRoom` snapshot, persisted as an `Intermediate` asset; disposition `accepted-no-render` when the render-service fails) and `drawRoomWireframe` (wireframe asset). Render-service is deprecated/left down, so expect `accepted-no-render` locally.
 
-All three are no-ops when no run is active (`!isAuditActive()`), so consumers don't need a separate prod/test code path. Audit capture is wired in `apps/worker/src/index.ts` when `AUDIT_ENABLED=true` (production); the integration tests construct the decorators directly.
+`RunAuditRecorderPostgres` is wired in `apps/orchestrator/src/worker.ts` when `AUDIT_ENABLED=true`, else `NullRunAuditRecorder` (well-formed handles, no writes). Sequence allocation is the producers' job: [[AgentRunAudit-Sequencing]].
 
-## AuditRunContext — the AsyncLocalStorage stage stack
+## Asset linkage (T-B7) — accepted only
 
-`apps/worker/src/agents/audit/AuditRunContext.ts` is the one piece of mutable state in the capture pipeline, and it's deliberately ambient:
+`AssetPersister` (`packages/asset-infra`) writes linkage through an `IAssetAuditSink`. The `persistAsset` activity builds a `RecorderAssetAuditSink` over the workflow's generation stage (starting at `auditSequenceBase`: 2, or 3 after an extraction-mode facet stage) and passes it to `finalizeAsset` as a per-call override; the persister's default sink is `NullAssetAuditSink`. `finalizeAsset` calls `recordAssetOutput(chosenV2.id, { accepted: true, verdict })` — one `asset-persist` action with one output `asset` artifact carrying `{ accepted: true, verdict }`. `AssetAuditOutputMetadata` is narrowed to that accepted shape; nothing writes `accepted: false` any more.
 
-- **`withAuditRun(input, fn)`** opens the root stage for a generation and runs `fn` inside an `AsyncLocalStorage` scope. Async work inside `fn` inherits the scope; concurrent work in a sibling AsyncLocalStorage doesn't leak. `endRootOnExit` controls whether the root stage closes on return (production: yes; integration tests sometimes hand-close).
-- **`withStage(input, fn)`** opens a child stage under the current top-of-stack frame. The frame holds the stage id, root id, and per-frame `nextActionSeq` / `nextChildSeq` counters. Throw inside `fn` → stage closes `status='failed'` and re-throws; success closes `completed`. The Map Forge agent wraps each phase, room, and attempt in `withStage`.
-- **`recordAuditAction(input)`** records an action against the top-of-stack stage. The frame's `nextActionSeq++` MUST stay synchronous with the read (no await between): furnishings persist concurrently within one phase frame, and the single-threaded event loop only keeps sequences unique while the read-modify-write is atomic.
-- **`recordAuditArtifact(input)`** attaches an artifact to a specific action (action-scoped, not stage-scoped).
-- **`recordAuditAssetOutput(assetId, metadata)`** synthesizes the `asset-persist` action that owns an accepted/rejected asset (see below).
-- **`markCurrentRunFailed()`** flips `state.failed` so `withAuditRun` closes the root stage `failed` even when the caller swallows the throw.
+`AuditVerdict` (P-3) is now `{ attemptCount: 1, refinedPrompt, acceptedRefineResult }`. Historical runs' artifacts still carry the old shape (`finalEvaluation`, `rejectedCandidates[]` with per-attempt eval classes) — the review frontend's `VerdictJson` keeps those fields optional, so old runs still render.
 
-The stack is `state.stack` on the `AsyncLocalStorage` store — push on entry, pop in `finally`. Sequences (`nextActionSeq` / `nextChildSeq`) are per-frame, monotonic, and never re-used.
+The reject→accepted grouping for **historical** runs is still resolved at *projection time* via `asset_relationships.relationship_type='rejected_candidate_for'` (`AuditAssetResolver.resolveRejectedParents`, kept read-only under DF2); new runs produce no such rows.
 
-## Asset linkage (T-B7) — accepted + rejected
+The v1 raw image (pre-bg-removal) is NOT separately recorded; it's reached at projection time via `assets.parent_version_id` (`AuditAssetResolver.resolveRawParents`) and surfaced as the asset descriptor's `final-raw` variant. Same "row absent → silently omit" policy as the other resolvers.
 
-`AssetPersister.persist` is the asset-side seam. After the v2 (processed) asset is created in the main `atlasforge` DB, the persister calls `recordAuditAssetOutput(result.assetId, { accepted: true, verdict })` — this synthesizes an `asset-persist` action against the currently-open audit stage, with one output `asset` artifact carrying `asset_id` + metadata `{ accepted: true, verdict: AuditVerdict }`.
+## Stage-tree correlation
 
-`AuditVerdict` (P-3) is the attempt history the review tool's `AttemptCard` renders: `attemptCount`, `finalEvaluation` (the whole `AgenticPipelineResult.evaluation`), `rejectedCandidates[]` (each with `attemptNumber`, `isHardReject`, the four eval classes, `failureMode`, `chromaLeakSeverity`, `feedback`, `refineResult`, `refinedPrompt`), `refinedPrompt`, `acceptedRefineResult`.
+Attribution is structural: workflows open explicit `level` / `room` / `attempt` / `generation` stages and stamp `AUDIT_META` keys (`levelIndex`, `roomId`, `attemptIndex`) on stage and action metadata; activities pass domain hints through `RecordingAgentCtx.metadata`. Producers MUST import the `AUDIT_META` / `STAGE_TYPE` / `ACTION_TYPE` constants — a typo silently mis-attributes (the historical "everything lands on `top-down-room-unknown`" bug). The prompt-store `_*` invoke-time keys (`_room_id`, `_promptName`) are still mirrored onto `rendered.parameters`, but no recorder reads them now.
 
-Rejected candidates persist via `AssetPersister.persistRejectedCandidates`, which calls `recordAuditAssetOutput(rejectAssetId, { accepted: false, attemptIndex })` per candidate. The reject→accepted grouping is resolved at *projection time* via `asset_relationships.relationship_type='rejected_candidate_for'` (`AuditAssetResolver.resolveRejectedParents`) — the audit tree's sequence order can't safely group concurrent persists.
+Map Forge has no whole-map `final-render` stage any more (deleted with the worker agent); per-room renders live under each room's eval `attempt` stage.
 
-The v1 raw image (pre-bg-removal) is NOT separately recorded; it's reached at projection time via `assets.parent_version_id` (`AuditAssetResolver.resolveRawParents`) and surfaced as `images['final-raw']`. Same "row absent → silently omit" policy as the other resolvers.
+## Asset Forge
 
-## Stage-tree correlation (the `_*` convention)
-
-Per-room / per-attempt attribution flows through invoke-time metadata on `_*`-prefixed keys (`_room_id`, `_attempt_index`, `_promptName`). `LLMPrompt.invoke` and `ImageGenPrompt.invoke` mirror these onto `rendered.parameters` so the auditing decorator reads them without parsing slug strings. `_promptName` is system-reserved (set by the prompt itself, not by callers) and non-spoofable.
-
-The decorators then either (a) stamp them on the action's `metadata` directly, or (b) rely on the ambient stage frame — Map Forge opens explicit `room` and `attempt` stages (`withStage({ stageType: 'room', metadata: { roomId } })` etc.), and the projector's `contextFor` walks up the stage tree at read time to derive `roomId` / `attemptIndex` for any action that didn't stamp them itself.
-
-Breaking the convention silently mis-attributes captures (the historical "everything lands on `top-down-room-unknown`" bug).
-
-## Map Forge whole-map final render
-
-After the pipeline finishes (Map Forge handles the approve flow), `MapForgeAgent.renderFinalMap` opens a `final-render` phase stage and renders the compiled map via the (audit-wrapped) render client. The action carries no `roomId`, which is how the projector tells the whole-map final render apart from per-room attempt renders. `projectFinalMapUrl` resolves it to a signed URL and surfaces it as `MapForgeRunDetail.finalMapUrl`. The render is non-fatal — failure closes the `final-render` stage `failed` (preserving audit truth) but never fails the run.
-
-## Asset Forge / bg-removal-retry
-
-R-1b extended the same capture path to the standalone Asset Forge generation flow (`ImageGenerationServiceV2`), so bg-removal-retry runs land in the same `agent_runtime` tree with the same `asset-persist` linkage and verdict. No separate writer.
+`assetForgeWorkflow` writes the same tree: a standalone run owns a `run` root + `generation` child; a map-forge child nests one `generation` stage under the parent's `assets` phase. Under the generation stage: the assess llm-call, **one** `attempt-1` stage (refine llm-call, image-gen, background-removal), an optional `extract-facets` stage, then the single `asset-persist`. No separate writer.
 
 ## Projection back to the wire contract
 
 The review service projects `agent_runtime` rows as-is into the tree-shaped `RunTree` / `NodeDetail` wire contract the frontend consumes (see [[Review-Service]] for the wiring and `apps/review-service/backend/src/services/auditProjection.ts` — `projectRunTree` / `projectNodeDetail` — for the pure projection functions). The frontend renders the tree directly; the flatten-and-reconstruct path was deleted in the LangGraph redesign Phase 6 (2026-06).
 
-## What was retired (R-3 + R-4 + R-5, 2026-06)
+## What was retired (R-3 + R-4 + R-5, #613; 2026-06)
 
+- Worker `AuditingLLM` / `AuditingImageGenerator` / `AuditingRenderClient` / `AuditRunContext` (`withAuditRun` / `withStage`) — deleted with `apps/worker/src/agents/**` (#613); the orchestrator path above replaces them.
 - `StageManifestWriter` (numbered per-stage JSON + `manifest.json`) — deleted.
 - `writeAttemptArtifacts` (per-asset `verdict.json` + raw/processed/final images) — deleted.
 - `CapturingLLM` / `CapturingImageGenerator` / `CapturingRenderClient` / `CapturingApplyFix` / `CapturingArtifactRepository` — deleted.
-- `apps/worker/test-fixtures/**/__output__/` runtime trees — no longer produced; the auditing decorators are the sole capture path.
+- `apps/worker/test-fixtures/**/__output__/` runtime trees — no longer produced; the audit DB is the sole capture path.
 - `REVIEW_DB_ENABLED` flag — removed; the DB IS the source.
 
 ## Boundaries
 
 - What reads the captured tree and serves it: [[Review-Service]].
 - How a reviewer navigates a run: [[Review-NodeTree-UI]].
-- The pipelines being captured: [[MapForgeAgent]], [[PhaseOrchestrator]], [[AgenticImageGenerationPipeline]], [[AssetVersioning-and-Relationships]] (for the v2→v1 raw link).
+- The pipelines being captured: [[MapForgeAgent]], [[AssetForgeAgent]], [[Orchestrator-Service]], [[AssetVersioning-and-Relationships]] (for the v2→v1 raw link). Sequence contract: [[AgentRunAudit-Sequencing]].
 - Foundational rules cited: [[Architecture-Decoupling]] (DI, repositories, artifact handoff), [[Architecture-Determinism]] (audit truth = projector source of truth), [[Type-Discipline]] (narrow at the DB/JSON boundary).

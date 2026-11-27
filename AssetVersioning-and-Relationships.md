@@ -20,12 +20,12 @@ version_notes      TEXT                   -- free-form
 
 ## The auto-root trigger
 
-`trigger_set_version_root_id` (migration 015) fires `BEFORE INSERT` and, when `version = 1 AND parent_version_id IS NULL`, sets `version_root_id := NEW.id`. This is what makes "create a v1 asset" atomic — no separate UPDATE, no application code to coordinate. New code paths that need version chains can omit the versioning fields entirely and rely on the trigger; chain extensions (v2, v3) must supply `version_root_id`, `version`, `parent_version_id` explicitly.
+`trigger_set_version_root_id` (migration 015; function `atlasforge.set_version_root_id_on_insert()`) fires `BEFORE INSERT` and, when `version = 1 AND parent_version_id IS NULL`, sets `version_root_id := NEW.id`. This is what makes "create a v1 asset" atomic — no separate UPDATE, no application code to coordinate. New code paths that need version chains can omit the versioning fields entirely and rely on the trigger; chain extensions (v2, v3) must supply `version_root_id`, `version`, `parent_version_id` explicitly.
 
 ## Indexes
 
 - **`idx_assets_version_root_version`** — `UNIQUE(version_root_id, version) WHERE deleted_at IS NULL`. One row per version number per root; soft-deleted versions don't block the slot.
-- **`idx_assets_version_root_latest`** — `(version_root_id, version DESC)`. The "give me the latest version" query is a 1-row index lookup.
+- **`idx_assets_version_root_latest`** — `(version_root_id, version DESC) WHERE deleted_at IS NULL`. The "give me the latest version" query is a 1-row index lookup.
 - **`idx_assets_parent_version`** — `(parent_version_id)`. Reverse-walk by parent.
 
 ## Asset.createNewVersion
@@ -53,7 +53,7 @@ Three load-bearing rules:
 2. **`ownerUserId`, `creatorId`, and `mapId` persist across versions.** A new version of a concept-hero asset stays associated with the same map.
 3. **`facets` and `categoryData` are merged**, not replaced — `{ ...this.facets, ...newData.facets }`. Drop a field by setting it to `undefined` in `newData`.
 
-`findByVersionRoot(rootId)` returns every version of a root ordered by `version`. `Asset.getVersionHistory(assetRepo)` is the convenience wrapper.
+`findByVersionRoot(rootId)` (optional on `IAssetRepository`) returns every non-deleted version of a root ordered by `version`. `Asset.getVersionHistory(assetRepo)` is the convenience wrapper.
 
 ## Resolving "the latest version" (≠ relationships)
 
@@ -63,7 +63,7 @@ Assets have **no version labels** (unlike [[Map]], which has `findVersionByLabel
 
 Relationships (`extracted_from` / `assembled_from` / `rejected_candidate_for`) are a **separate lineage axis** and are never consulted to find the current version. Conflating the two is a common mistake: "latest" is a version-column query; relationships record how *distinct* assets derive from each other.
 
-**Orchestrator note (ADK+Temporal migration):** the asset-forge `evaluateImage` (and the coming refiner) activities reference images by the **exact version UUID** — `AssetVersionRef { assetId, version }` → `findById`, deliberately sidestepping "latest" so a replayed workflow always resolves the same bytes; `version` is asserted against the resolved row to catch a stale ref. Persist-then-evaluate writes each candidate as its own version and links rejects to the accepted asset via `rejected_candidate_for`.
+**Orchestrator note (ADK+Temporal migration):** the orchestrator's image-reading activities (`generateAndProcess`'s user reference, `extractFacets`, `readout`, `extractPalette`) reference images by the **exact version UUID** — `AssetVersionRef { assetId, version }` → `AssetImageResolver` → `findById`, deliberately sidestepping "latest" so a replayed workflow always resolves the same bytes; `version` is asserted against the resolved row to catch a stale ref. Asset generation writes its one candidate as a v1 (raw) → v2 (processed) chain and finalizes the v2; since PR-3 nothing links rejects any more.
 
 ## AssetRelationship
 
@@ -102,7 +102,7 @@ return assetRepo.findByIds(parentIds)            // exact versions, by UUID
 
 - **`extracted_from`** — a wall slice extracted from a material asset. The relationship's `metadata` carries slice parameters (start/end percentages, edge feathering).
 - **`assembled_from`** — a kitbashed asset built from N source parts. `sequence_order` is the assembly order; the same parent can appear multiple times (3 rubies in one assembly), each with its own row id.
-- **`rejected_candidate_for`** — added Phase 8. Hard-rejected candidates from [[AgenticImageGenerationPipeline]] persist as `status = 'Rejected'` asset rows with this relationship pointing at the accepted asset. The Map Forge review tool reconstructs the per-asset attempt history by walking these edges.
+- **`rejected_candidate_for`** — added Phase 8. Hard-rejected candidates from [[AgenticImageGenerationPipeline]] persisted as `status = 'Rejected'` asset rows with this relationship pointing at the accepted asset. **No longer produced** (single-pass generation, retire-worker-and-image-service PR-3); the enum value, migrations 027/028 and existing rows stay for history (DF2). The review tool still walks the historical edges read-only; the API's version-history response is now `{ versionChain }` only.
 
 ## AssetStretchSection — orthogonal third axis
 

@@ -1,5 +1,5 @@
 ---
-Summary: The framework-neutral discriminated union that describes every UI primitive AtlasForge can render. Plain data — no React, no PixiJS, no behavior beyond event callbacks — so the same tree can render through [[AtlasUIElementRenderer]] to React DOM today and any other backend tomorrow. Layouts compose primitives into trees; the multi-pass renderer in [[FunctionalComponent-and-Renderer]] flattens functional components into pure-primitive trees before render.
+Summary: The framework-neutral element shape (a `type`-tagged base interface plus one subtype per primitive) that describes every UI primitive AtlasForge can render. Plain data — no React, no PixiJS, no behavior beyond event callbacks — so the same tree can render through [[AtlasUIElementRenderer]] to React DOM today and any other backend tomorrow. Layouts compose primitives into trees; the multi-pass renderer in [[FunctionalComponent-and-Renderer]] flattens functional components into pure-primitive trees before render.
 Tags: #ui #atlas-ui #primitives #data-shape #atlasforge
 ---
 
@@ -7,7 +7,7 @@ Tags: #ui #atlas-ui #primitives #data-shape #atlasforge
 
 ## The base shape
 
-Every element is `{ id, type, visible?, disabled?, animation?, onPointerEnter?, onPointerLeave?, onPointerDown?, onPointerUp?, onClick? }`. `type` is the discriminator (`'label' | 'button' | 'panel' | 'slider' | ...`). `id` is mandatory — the multi-pass renderer's `assertUniqueSiblingIds` throws at render time if two siblings clash, surfacing the bug at first paint rather than under user interaction. `animation` carries CSS keyframe metadata (`name`, `duration`, `timing`, `iteration`, `delay`) that [[AtlasUIElementRenderer]] converts into CSS animations.
+Every element is `{ id, type, visible?, disabled?, animation?, onPointerEnter?, onPointerLeave?, onPointerDown?, onPointerUp?, onClick? }` (`apps/ui/src/atlasforge/ui/AtlasUIElement.ts`). In code this is a base interface with `type: string`, extended by one interface per primitive that narrows `type` to a literal (`'label' | 'button' | 'panel' | 'slider' | ...`) — an open set, not a closed TS union, which is what lets functional-component `type` strings ride in the same tree. `id` is mandatory. `assertUniqueSiblingIds` (`ui/runtime/key.ts`) throws on duplicate sibling ids, but it runs only inside `buildVNode`, which the production `renderUITree` path does not call — duplicate ids are not caught at paint today. `animation` carries CSS keyframe metadata (`name`, `duration`, `timing`, `iteration`, `delay`) that [[AtlasUIElementRenderer]] converts into CSS animations.
 
 ## The primitive catalog
 
@@ -25,7 +25,7 @@ Every element is `{ id, type, visible?, disabled?, animation?, onPointerEnter?, 
 | `'accordion'` | `AtlasAccordion` | Collapsible. Items carry `expanded?`, optional `statusElement` (e.g. a status dot), optional `onHeaderClick` side effect. |
 | `'scroll-container'` | `AtlasScrollContainer` | A scrollable wrapper. |
 | `'rich-text'` | `AtlasRichText` | An ordered `RichTextContent[]` where each segment is `'text' | 'bold' | 'italic' | 'code' | 'link' | 'emoji'`. |
-| `'message-bubble'`, `'typing-indicator'`, `'status-indicator'`, `'chat-ui'` | Chat primitives | Wire the AI Assistant module's message timeline. |
+| `'message-bubble'`, `'typing-indicator'`, `'status-indicator'` | Chat primitives | Wire the AI Assistant's message timeline. (`'chat-ui'` is not a primitive: it is a CoreUI functional component, `ChatUIComponent`, registered by `CoreUILibrary`.) |
 | `'progress-bar'`, `'stage-list'` | Progress UI | Long-running operations (export tiling, asset generation). |
 | `'dialog'` | `AtlasDialog` | Modal — managed by `DialogManager`. |
 
@@ -36,10 +36,12 @@ Every element is `{ id, type, visible?, disabled?, animation?, onPointerEnter?, 
 `AtlasUILayout` is its own discriminated union — the inner shape of an `AtlasUIPanel`:
 
 - `'vertical'` — flex column; `padding`, `gap`, `align`, `justify`, optional `columns: N` (renders as CSS grid instead of flex), `children: AtlasUIElement[]`.
-- `'horizontal'` — flex row; same fields plus `wrap`, `scroll`.
+- `'horizontal'` — flex row; same fields minus `columns`, plus `wrap`, `scroll`, and `justify: 'between'`.
 - `'border'` — five-slot region layout: `top`, `left`, `right`, `bottom`, `center`.
 - `'horizontal-tri'` — three slots: `left`, `center`, `right` (top-bar style).
 - `'vertical-tri'` — three slots: `top`, `center`, `bottom`.
+
+(The two `-tri` layouts are typed and walked by the multi-pass renderer, but `renderLayout` in [[AtlasUIElementRenderer]] has no case for them and renders `Unknown layout`.)
 
 Every layout type carries `id`, `visible?`, `disabled?`, `padding?`, and its specific children/slots. Layouts nest freely — a panel can contain a panel can contain an accordion can contain a panel.
 
@@ -49,4 +51,4 @@ The single hard rule: an `AtlasUIElement` value contains **no closures over rend
 
 ## Who produces these trees
 
-[[AtlasModule-and-AtlasLibrary]] modules return `panelUI: AtlasUIElement` (their floating canvas overlay) and `topBarUI: AtlasUIElement` (their top-bar contribution). `getEditorSession(...)` returns a `{ panel: AtlasUIElement, canvasTool?, dispose }` triple. Functional components composed in those panels are themselves `AtlasForgeFC<Props>` functions returning `AtlasUIElement`. Map Forge planning panels, the asset manager's grid, the wall inspector, and every dialog in the app are this same data structure all the way down.
+[[AtlasModule-and-AtlasLibrary]] modes carry `panelUI?: AtlasUIElement` (their floating canvas overlay); modules contribute top-bar UI via `getTopBarUI(): AtlasUIElement | undefined`. `createEditorSession(...)` returns an `EditorSession` whose core is `{ panel: AtlasUIElement, canvasTool?, dispose }`. Functional components composed in those panels are themselves `AtlasForgeFC<Props>` functions returning `AtlasUIElement`. Map Forge planning panels, the asset manager's grid, the wall inspector, and every dialog in the app are this same data structure all the way down.

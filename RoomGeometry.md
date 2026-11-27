@@ -5,7 +5,7 @@ Tags: #map-forge #geometry #schema #prompts #atlasforge
 
 # RoomGeometry
 
-The furnishing step is a diffusion model, and free integers are the wrong vocabulary for it: it composes to fill its frame and it takes a fixed `aspectRatio` parameter that silently beats any prose asking for proportions. So a building room's geometry is a **shape from a finite table**, and everything numeric about the room is derived from that shape. Design of record: `.ai/plans/2026-08-11-structure-type-building-envelope/ROOM-GEOMETRY.md` (read its HANDOFF §4 corrections first). Landed 2026-08 → 2026-09 in #653–#655 and #662–#666.
+The furnishing step is a diffusion model, and free integers are the wrong vocabulary for it: it composes to fill its frame and it takes a fixed `aspectRatio` parameter that silently beats any prose asking for proportions. So a building room's geometry is a **shape from a finite table**, and everything numeric about the room is derived from that shape. Design of record: `.ai/plans/2026-08-11-structure-type-building-envelope/ROOM-GEOMETRY.md` (read its HANDOFF §4 corrections first). Landed 2026-08 → 2026-09 in #653–#655 and #662–#666; `xs` retired in #675–#676.
 
 ## The data shape
 ```ts
@@ -24,7 +24,7 @@ type PersistedRoomGeometry = IRRoomGeometry | { x; y; width; height }         //
 |---|---|---|
 | `planRooms` (planner-rooms prompt) | the **tier** per room, `size`, required | — |
 | `layout` (layout prompt) | the **ratio** within the tier, and `x, y` | change the tier — a changed tier is put back with a warn; a ratio the tier doesn't offer snaps to the nearest offered (`snapAspectRatioToTier`) |
-| `genReferenceImage` (top-down-room prompt) | the image's `aspectRatio` **parameter** (single author; the YAML declares none) and the **scale block** (feet, size class, furniture band, `describeRoomScale`) | invent a size for a room with no geometry |
+| `genLevelReference` (top-down-level prompt) | the level image's `aspectRatio` (the bucket the level plan was padded to) and each room's **scale line** (feet, furniture band, `describeRoomScale`); a room's reference is its exact-rect crop of that image | invent a size for a room with no geometry |
 | `validateMap` repair | `x, y` only, schema chosen **per map** (tiered vs legacy — never a union) | de-tier a room |
 
 The planner owns the tier because it is the step doing the area arithmetic against the envelope; a floor that will not pack is then visibly a planning fault (carve), not something layout hid by resizing. Decided with Edgar 2026-09-06.

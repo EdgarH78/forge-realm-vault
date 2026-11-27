@@ -1,5 +1,5 @@
 ---
-Summary: The generic plan-reflect-execute loop in `packages/agents/src/platform/`. State is a user-defined `S`; a Planner produces a Plan, Specialists execute steps with ToolRegistry-mediated state mutations, and a Reflector updates the plan between steps. Snapshot-based — persistence is delegated. NOT currently used by map generation; that path runs through [[PhaseOrchestrator]].
+Summary: The generic plan-reflect-execute loop in `packages/agents/src/platform/`. State is a user-defined `S`; a Planner produces a Plan, Specialists execute steps with ToolRegistry-mediated state mutations, and a Reflector updates the plan between steps. Snapshot-based — persistence is delegated. NOT used by map generation; that path is the Temporal workflow tree [[MapForgeAgent]] (the old [[PhaseOrchestrator]] is deleted).
 Tags: #agent #platform #plan-reflect #state-machine #atlasforge
 ---
 
@@ -7,7 +7,7 @@ Tags: #agent #platform #plan-reflect #state-machine #atlasforge
 
 ## Identity
 
-`DeepAgent<S>` is the platform-level generic agent. `S` is the consumer's state type — for the `PromptAssistantAgent` runtime, `S` is `PromptAssistantState`; new agents can pick anything. Construction takes a `Planner<S>`, a `Reflector<S>`, a `SpecialistRegistry<S>`, a `ToolRegistry<S>`, an `initialState: S`, and a config `{ maxSteps = 12, autoFinishOnAllDone = true }`. The agent owns a single `DeepAgentSnapshot<S>` internally; `loadSnapshot` / `getSnapshot` are the persistence seams — actual storage is the caller's job (see [[AgentRuntimeSchema]] for the production wiring).
+`DeepAgent<S>` is the platform-level generic agent. `S` is the consumer's state type — for the `PromptAssistantAgent` runtime, `S` is `PromptAssistantState`; new agents can pick anything. Construction takes a `Planner<S>`, a `Reflector<S>`, a `SpecialistRegistry<S>`, a `ToolRegistry<S>`, an `initialState: S`, and a config `{ maxSteps = 12, autoFinishOnAllDone = true }`. The agent owns a single `DeepAgentSnapshot<S>` internally; `loadSnapshot` / `getSnapshot` are the persistence seams — actual storage is the caller's job (`PromptAssistantAgent` persists only `snapshot.state`, into an `InMemoryAgentStateStore` keyed by session id).
 
 ## The Plan shape
 
@@ -63,4 +63,6 @@ Three termination conditions: `plan.done`, `maxSteps` exceeded, or no pending st
 
 ## Where it lives — and doesn't
 
-`DeepAgent` is the runtime under `PromptAssistantAgent` (the prompt-editing assistant in `packages/agents/src/runtimes/PromptAssistantAgent/`). It is **not** the runtime under [[MapForgeAgent]] — map generation uses [[PhaseOrchestrator]], a more rigid sequential state machine where phase order is fixed at the call site and no reflector revises the plan. The two architectures coexist: DeepAgent is the open-ended deep loop, PhaseOrchestrator is the deterministic production pipeline.
+`DeepAgent` is the runtime under `PromptAssistantAgent` (the prompt-editing assistant in `packages/agents/src/runtimes/PromptAssistantAgent/`). It is **not** the runtime under [[MapForgeAgent]] — map generation is a fixed Temporal workflow tree (`mapForgeParentWorkflow` in `apps/orchestrator`) where stage order is fixed in workflow code and no reflector revises the plan (it replaced the deleted [[PhaseOrchestrator]]). DeepAgent is the open-ended deep loop; the workflow tree is the deterministic production pipeline.
+
+**No app consumes it today:** nothing in `apps/` imports `@atlasforge/agents` (only `tsconfig.base.json` paths and Dockerfile `COPY`s reference it), so `DeepAgent`/`PromptAssistantAgent` run only under the package's own tests.

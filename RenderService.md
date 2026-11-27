@@ -1,31 +1,35 @@
 ---
-Summary: The headless-Chromium map-rendering microservice on port 5200. Hosts the [[UI-Service]]'s headless bundle at `/headless/` and exposes `POST /render` that drives a single warm Playwright browser to produce a PNG from a `SerializedMap`. Used by [[MapForgeAgent]]'s `SelfEvalAndFixPhase` to evaluate compiled maps in-loop. JWT is forwarded verbatim to [[API-Service]] for asset fetches inside the page; [[API-Service]] enforces the scope bound.
+Summary: The headless-Chromium map-rendering microservice on port 5200. Hosts the [[UI-Service]]'s headless bundle at `/headless/` and exposes `POST /render` that drives a single warm Playwright browser to produce a PNG from a `SerializedMap`. **Decommissioned in prod** (commit bd4d9fd4, 2026-08-23): no longer built or deployed by `cloudbuild.yaml`, and in dev it sits behind the `render` compose profile (left down; captures run without it). Code is kept runnable. Its only caller is [[Orchestrator-Service]]'s `renderRoom` activity, reached only via `roomEvalWorkflow` behind the OFF `mapForge.perRoomEval` flag. JWT is forwarded verbatim to [[API-Service]] for asset fetches inside the page; [[API-Service]] enforces the scope bound.
 Tags: #service #render #headless #playwright #atlasforge
 ---
 
 # RenderService
 
+## Status — decommissioned
+
+Commit bd4d9fd4 removed `build-render-service`, `push-render-service`, `deploy-render-service`, `set-api-render-service-url` and the `_RENDER_SERVICE` substitution from `cloudbuild.yaml` — it billed ~$207/mo at `--min-instances=1` while serving zero requests. CI builds exclude it (`.github/workflows/ci.yml` `--filter='!@atlasforge/render-service'`). In `docker-compose.yml` it carries `profiles: ["render"]`, so it only starts with `docker compose --profile render up render-service`. The orchestrator compose env still sets `RENDER_SERVICE_URL=http://render-service:5200`; `assertOrchestratorConfig` requires it only when `mapForge.perRoomEval` is on, and `featureFlags.ts` builds `StaticFeatureFlags([])` (all off). Everything below describes the code as it stands, not a running service.
+
 ## Stack & shape
 
-`apps/render-service/` is Fastify 5 + Playwright 1.58 + TypeScript 5.5. Single binary, single process, single warm Chromium. `Dockerfile.render-service` ships Chromium + the UI's `dist/` bundle. Port 5200. `/health` is wired to return 503 *until* `BrowserPool.start()` completes, so a caller sees the service as ready only when it can actually render.
+`apps/render-service/` is Fastify 5 + Playwright 1.59 (runtime image `mcr.microsoft.com/playwright:v1.59.1-jammy`) + TypeScript 5.5. Single binary, single process, single warm Chromium. `Dockerfile.render-service` ships Chromium + the UI's `dist/` bundle. Port 5200. `/health` is wired to return 503 *until* `BrowserPool.start()` completes, so a caller sees the service as ready only when it can actually render.
 
 ## BrowserPool — exactly one warm page
 
 `apps/render-service/src/browser/BrowserPool.ts` owns one `Browser` + one `BrowserContext` + one `Page` for the lifetime of the process. Cloud Run `concurrency = 1` (D-08) — exactly one render is in flight at any moment, so the single-page design fits the deployment.
 
-Launch options (`launchOptions.ts`): `--no-sandbox`, `--disable-gpu`, `--disable-dev-shm-usage`, `--shm-size=2gb` provided externally by docker-compose. Each `render()` call:
+Launch options (`launchOptions.ts`): `--no-sandbox`, `--disable-dev-shm-usage`, `--disable-gpu`, `--use-angle=swiftshader`, `--use-gl=angle`, `--hide-scrollbars`; the 2 GB `/dev/shm` comes from docker-compose `shm_size: '2gb'`, not a Chromium flag. Each `render()` call:
 
-1. Installs a `page.route('**', handler)` for outbound asset fetches.
+1. Installs a `page.route('**/api/**', handler)` for backend fetches (plus a storage-origin route when `RENDER_STORAGE_REWRITE_FROM` is set).
 2. `page.goto('/headless/?headless=1')` if the page hasn't loaded the bundle yet (warm-path: skip).
 3. `page.evaluate(window.__renderMap, { map, ...dims })` with a 10-second timeout (`RENDER_TIMEOUT_MS`).
 4. Extracts the rendered PNG as base64 via `PIXICanvasExtractor`.
-5. `page.unroute(...)` in a `finally` so the per-request JWT closure doesn't leak to the next render (W3 fix).
+5. `page.unroute('**/api/**')` in a `finally` so the per-request JWT closure doesn't leak to the next render (W3 fix).
 
 `BrowserNotReadyError` and `RenderTimeoutError` bubble up to the route handler for HTTP error mapping.
 
 ## Static server — the UI's headless bundle
 
-`registerStaticUiDist(app)` mounts `apps/ui/dist` at `/headless/`. In dev, the volume is bind-mounted: `./apps/ui/dist:/app/apps/ui/dist:ro` — frontend rebuilds in the [[UI-Service]] container immediately become available to the render service without rebuilding `Dockerfile.render-service`. In prod, `dist/` is baked into the image at build time.
+`registerStaticUiDist(app)` mounts all of `apps/ui/dist` at the root prefix (the headless HTML references `/assets/headless-*.js` absolutely) with a 404 fallback that serves `dist/headless/index.html` for any `/headless/*` path. In dev, the volume is bind-mounted: `./apps/ui/dist:/app/apps/ui/dist:ro,z` — frontend rebuilds in the [[UI-Service]] container immediately become available to the render service without rebuilding `Dockerfile.render-service`. In prod, `dist/` is baked into the image at build time.
 
 The headless bundle is one of two entry points produced by Vite (`vite.config.ts` inputs `main` and `headless`). It strips chrome, panels, and input controllers, leaving exactly the canvas + the `window.__renderMap(opts)` function — enough to render a map and nothing more. This is the same WorldCanvas / [[AtlasForgePixiCanvas]] that the [[UI-Service]] uses; identical geometry, identical output, by [[Architecture-Determinism]] design.
 
@@ -34,11 +38,11 @@ The headless bundle is one of two entry points produced by Vite (`vite.config.ts
 Two body shapes are accepted (Phase 13.2 Wave 2):
 
 - **Legacy** — body is `SerializedMap`. `computeRenderDimensions(map)` derives the bbox from map geometry.
-- **Envelope** — body is `{ map: SerializedMap, renderOpts?: RenderBbox }`. `renderOpts` carries six pre-computed fields `{ worldOriginX, worldOriginY, worldWidth, worldHeight, width, height }` used verbatim, bypassing server-side bbox math. [[MapForgeAgent]]'s `SelfEvalAndFixPhase` always sends the envelope so per-room renders frame exactly the room.
+- **Envelope** — body is `{ map: SerializedMap, renderOpts?: RenderBbox, attachments?: AssetAttachments }` (detected via `'map' in body`). `renderOpts` carries six pre-computed fields `{ worldOriginX, worldOriginY, worldWidth, worldHeight, width, height }` used verbatim, bypassing server-side bbox math; `attachments` carries inline asset bytes. The orchestrator's `renderRoom` sends the envelope (bbox + inline assets from `buildInlineAssets`) so per-room renders frame exactly the room.
 
 Auth: `Authorization: Bearer <jwt>` required, 401 if missing. **The JWT is not verified here** — it's forwarded verbatim to [[API-Service]] for asset fetches; the API middleware is the verifier (D-13/D-14). This is the documented one-way trust — the render service trusts inbound callers (a tampered token will be rejected when it hits the API), but it never elevates privilege.
 
-Error mapping: `RenderTooLargeError` → 413, `EmptyMapError` → 400, `RenderTimeoutError` → 504.
+Error mapping: `RenderTooLargeError` → 413, `EmptyMapError` → 400, `RenderTimeoutError` → 504, anything else → 500 `RENDER_FAILED`.
 
 ## Asset-fetch interception
 

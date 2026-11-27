@@ -1,5 +1,5 @@
 ---
-Summary: The Review Service frontend — a React SPA whose centerpiece is a data-driven LangGraph/LangSmith-style **node tree** that renders a Map Forge run exactly as the `agent_runtime` audit tree shaped it (stage and action nodes, merged & sequence-ordered, no client-side reconstruction). A two-pane layout: a recursive `RunTreeView` on the left, a `NodeDetailPane` (Overview / Inputs / Outputs / Tags) on the right. Artifact bodies load lazily on node selection; text/json render in Monaco, assets in an image viewer + variant filmstrip. Tags anchor to any node via `nodeRef`. The old Phase→Level→Room→Step reconstruction stack (`buildStageTree`, `StageHierarchy`, planning bodies, attempt timeline, asset gallery) was deleted in Phase 6 (2026-06). Backed by [[Review-Service]]; data shapes from [[Review-Capture-Pipeline]].
+Summary: The Review Service frontend — a React SPA whose centerpiece is a data-driven LangGraph/LangSmith-style **node tree** that renders a run (Map Forge, or a standalone Asset Forge generation) exactly as the `agent_runtime` audit tree shaped it (stage and action nodes, merged & sequence-ordered, no client-side reconstruction). A two-pane layout: a recursive `RunTreeView` on the left, a `NodeDetailPane` (Overview / Inputs / Outputs / Tags) on the right. Artifact bodies load lazily on node selection; text/json render in Monaco, assets in an image viewer + variant filmstrip. Tags anchor to any node via `nodeRef`. The old Phase→Level→Room→Step reconstruction stack (`buildStageTree`, `StageHierarchy`, planning bodies, attempt timeline, asset gallery) was deleted in Phase 6 (2026-06). Backed by [[Review-Service]]; data shapes from [[Review-Capture-Pipeline]].
 Tags: #review #tooling #atlasforge #ui
 ---
 
@@ -10,12 +10,12 @@ The frontend (`apps/review-service/frontend`) is a small React Router SPA. Its d
 ## Routes (SPA)
 
 Four routes (`App.tsx`):
-- `/runs` — `RunsIndex`: all runs across both pipelines.
-- `/runs/:runId` — `RunDetail`: bg-removal-retry fixture list (Asset Forge surface).
-- `/runs/:runId/:fixtureId` — `AttemptDetail`: the single-asset review (image grid + per-attempt pipeline view via `FixtureReviewBody`/`AttemptCard` + tag controls). The Asset Forge surface.
+- `/runs` — `RunsIndex`: every root stage in `agent_runtime`. The backend tags every row `pipeline:'map-forge'`, so each links to the node tree (standalone Asset Forge runs included).
+- `/runs/:runId` — `RunDetail`: bg-removal-retry fixture list (legacy Asset Forge surface).
+- `/runs/:runId/:fixtureId` — `AttemptDetail`: the single-asset review (image grid + per-attempt pipeline view via `FixtureReviewBody`/`AttemptCard` + tag controls).
 - `/map-forge/:runId/:runDir` — `MapForgeRunDetail`: the node-tree run review. The centerpiece.
 
-The bg-removal-retry / Asset Forge surface (`RunsIndex` / `RunDetail` / `AttemptDetail`) is a **separate pipeline** and an explicit fast-follow for tree unification — it was deliberately preserved through the Phase 6 deletion.
+The legacy bg-removal-retry surface (`RunDetail` / `AttemptDetail`) survived the Phase 6 deletion in the frontend only: its backend routes (`/api/runs/:runId[/:fixtureId]`, plus the `asset-detail` / `asset-tags` client calls) were removed with the file source (R-3), and `RunsIndex` no longer links to it. Asset Forge runs are reviewed through the node tree.
 
 ## The node model (one rule, no per-pipeline branches)
 
@@ -48,6 +48,6 @@ For a **container** node the server resolves boundary artifacts (Q1: server-side
 ## Boundaries
 
 - Backend APIs, repositories, the tree projection, and tag persistence: [[Review-Service]].
-- How the audit tree is *written* by the auditing decorators: [[Review-Capture-Pipeline]].
+- How the audit tree is *written* (orchestrator workflows + audit activities): [[Review-Capture-Pipeline]].
 - Read the codebase for exact component props and the current projectors — the tree is generic, but the icon/label maps grow as the pipeline gains stage/action types.
 - UI tech is plain React/Tailwind (Q3: this dev tool stays plain React; AtlasUI declarative elements are for the production UI only).

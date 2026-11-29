@@ -71,6 +71,15 @@ Beyond those, there is no other dirty signal. Touching a vector in place would s
 
 **Region tiling is currently dormant.** `FlattenedCacheManagerImpl` implements per-region 2048×2048 `RenderTexture` tiles keyed `layerIdx:tileX:tileY`, but that path is driven by `check()`, whose only caller delegates downward from `ShadowCacheManager` — nothing above ever calls it. So `_pendingChecks` stays empty, `_endItemTrackingLayer` is inert, and every layer takes the flatten-all path against a single pseudo-region covering the whole layer. Invalidation therefore re-bakes an entire layer, not a tile. Treat the region machinery as built-but-unwired until a caller appears.
 
+## Wall clip (`clip?: ObjectClip`)
+
+`AssetFillOptions.clip?` and `ShadowDrawParams.clip?` carry a MapObject's wall clip from map-core ([[MapItem-Hierarchy]], [[Layer-and-Level]]). Absent or `none` means draw as before, so every other caller and canvas is unchanged. The canvas only clips to the given world-space polygon; it never sees walls.
+
+- **PIXI.** `_buildAssetFillContainer` returns an *unrotated* parent `Container` holding a polygon `Graphics` mask and the (possibly rotated) fill container, whose image and own rectangle mask are unchanged. Masking the rotated container directly would turn the world-space polygon with it. `drawShadow` wraps the built shadow the same way (`_withShadowClip`; clip parents are tracked in a private `WeakSet`, and emptying one never destroys the shared `_dropShadowBlurFilter`). The per-draw cache compares the clip with `ObjectClip.equals`, so a fill rebuilds when only its clip changes. A clipped object costs two stencil masks; unclipped objects pay nothing.
+- **Skia (`server-core` `SkiaAtlasCanvas`, exports).** `clipToObjectClip(ctx, clip)` applies an aliased `clipPath(polygon, Intersect)` under the current matrix. `drawAssetFill` calls it inside its existing `save`, before the rotation transform; `drawShadow` wraps every mode in `save` / clip / draw / `restore`. Aliased to match PIXI's stencil mask, so exports match the editor (regression fixture `test-fixtures/skia-render/wall-clip`).
+- **Blur reach.** Drop-shadow blur must stay within map-core's `DROP_SHADOW_REACH_MARGIN` (8 world units), or the clip cuts the blur where no wall is. Measured: PIXI about 24 px, Skia 30 px (3 sigma).
+- Canvases without `drawShadow` ([[VectorCanvas]], wrapper canvases) fall back to `drawGlow`/`drawVector`, whose options have no clip; no textured render takes that path.
+
 ## Extension boundary
 
 To add a new render mode: extend `AtlasCanvas` with the new method, implement it here, route it through `_cacheManager.submit` for free caching, and implement or no-op it in [[VectorCanvas]], the server-side implementation. Then stop. Never import `pixi.js` from module code or map-core.

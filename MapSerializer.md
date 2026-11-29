@@ -40,12 +40,13 @@ Per-level / per-layer deserialization runs in `Promise.all` for I/O concurrency 
 
 ## Versioned migrations
 
-`serialization/migrations/index.ts` maintains a registry of `N → N+1` `MigrationFn`s. `migrateToCurrentVersion` walks from the data's declared version up to `SERIALIZED_MAP_VERSION` (5), throwing `UnsupportedMapVersionError` if any step is unregistered. Four migrations ship today:
+`serialization/migrations/index.ts` maintains a registry of `N → N+1` `MigrationFn`s. `migrateToCurrentVersion` walks from the data's declared version up to `SERIALIZED_MAP_VERSION` (6), throwing `UnsupportedMapVersionError` if any step is unregistered. Five migrations ship today:
 
 - **v1 → v2** — remap a 6-layer stack to the 10-layer scheme; adds empty Terrain Background, Base Shadows, Objects and Top Shadows layers, and the old Reserved layer becomes Misc.
 - **v2 → v3** — wrap a flat `layers` array into a single default `Level` with elevation 0..10.
 - **v3 → v4** — (lighting AD15) append an empty Lights layer to every level (index 10 on a standard stack, the end of a non-standard one) and set `ambientDarkness: 0`. An older build cannot open v4 maps, so the UI and orchestrator deploy from one commit.
 - **v4 → v5** — (water ERD D9) version bump only. v5 adds the `water` item kind; a v4 map holds none, but the bump makes an older build refuse a map that may.
+- **v5 → v6** — (lighting reveal D1) every `light` item gains `data.colorEnabled: true`, so saved lights keep their colored look. New lights default to `false` (reveal lights, which only lift darkness); `LightSerializer` requires the boolean.
 
 New persisted shape changes append a `v(N) → v(N+1)` function; older saves migrate forward transparently.
 

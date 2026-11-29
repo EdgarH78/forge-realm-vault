@@ -34,6 +34,8 @@ Every method below returns a *new* `Map`. The originals are untouched, the same 
 
 `getItemsNear(layerIndex, point, radius)` is the broadphase: every item whose hitbox intersects a circle at `point`. Precision refinement is the caller's job (typically using `IVectorRuntimeOps.distanceToVector`).
 
+`objectClipAt(rect, shadow, policy)` returns the wall clip an object with that footprint would get on the current level (the Objects tool's placement preview). Placed objects get theirs from the `Level` constructor ([[Layer-and-Level]]), so `withItem(obj)` may hand back a clipped copy of `obj`.
+
 `getMapBounds()` reads the `TERRAIN_BACKGROUND_TILE_ID` tile in the `TERRAIN_BACKGROUND` layer and returns `{minX,minY,maxX,maxY}` or `null`. This is the **export crop window** — a missing or undersized terrain-background tile will crop the export. The dependency is intentional but fragile (tracked as `project_export_bounds_bg_tile_dependency`).
 
 ## The render orchestration

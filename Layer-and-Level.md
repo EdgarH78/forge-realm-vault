@@ -73,6 +73,18 @@ Custom policies are pluggable through the `Map` constructor's `layerPolicy` para
 
 `Level` class (`foundation/level.ts`) exposes `withBottomElevation`, `withTopElevation`, `withLayers`, `withAlias`, `withBelowLevelPreview`, `withAmbientDarkness` — all immutable. `ambientDarkness` (0–1, default 0, saved from v4) is the level's darkness with no light; map-core always carries the true value and any editor cap is UI-only. `Level.createDefault()` returns bottom=0, top=10, with the full 11-layer default stack (`DEFAULT_LAYER_COUNT`), each `Layer` named and id'd (`'terrain-background'`, `'floor'`, `'walls'`, …).
 
+## Wall clipping: the `Level` computes it
+
+Each MapObject on OBJECTS carries a derived `ObjectClip` ([[MapItem-Hierarchy]]). The **`Level` constructor is the only place it is computed**: it runs the pure `WallClipResolver.resolve(layers)` (`foundation/wall-clip-resolver.ts`), so every path that builds a `Level` (editor withers, Map Forge's compiler, map loads, `LevelPanel`) gets clips without remembering to ask.
+
+- **The AD7 skip.** `withLayers` compares every persisted wall and the OBJECTS layer with the old layers by reference (`WallClipResolver.clipsStillValid`). If all are unchanged it reuses the layers as they are. MISC churn (marquee, hover, previews) therefore costs nothing. Constructor paths always run the full pass.
+- **Unchanged objects keep their reference**, and the resolver returns the same layers array when nothing changed (immutability + reference equality drive the editor bake).
+- **Blocking edges**: every *persisted* wall on any layer of the level (transient preview walls never clip) via `wall-occluders` with `windows: 'wall'` (closed doors and windows block; open door gaps don't). Lighting uses the same module with `windows: 'open'`, so light still passes through windows. Occluders are discretized with `occlusionPolicy(object policy)` and cached per wall and mode.
+- **Per object**: center = exact bounds center; radius = half the exact diagonal + the policy's `maxError` (so the visibility polygon's chords don't cut free corners) + `shadowOffset + DROP_SHADOW_REACH_MARGIN` when the object has a drop shadow. `DROP_SHADOW_REACH_MARGIN = 8` world units; renderers must keep their drop-shadow blur inside it. Exact bounds come from `createRenderVectorRuntimePolicy()`, not the model policy, because the model rounds boxes to whole units while renderers draw the exact rectangle. A reach box that meets no blocking edge gives `none`; otherwise `region(visibilityPolygon(center, radius, edges))`.
+- **Only full stacks are clipped**: levels with at least `DEFAULT_LAYER_COUNT` (11) layers, where index 5 is OBJECTS. Legacy short stacks keep the old behavior.
+- **Placement preview**: `Map.objectClipAt(rect, shadow, policy)` returns one clip for a footprint that isn't on the map yet. Dragging, rotating or resizing an existing object needs no query: each move replaces the real object (`withItemInPlace`) and goes through the recompute. Wall edits commit once, on release.
+- Cost on the 3-level Mansion fixture: an edit adds about 1 ms, a load about 6 ms (benchmark `server-core/src/export/__tests__/wallClipBenchmark.test.ts`).
+
 ## Indexing convention
 
 The `levels` array is **topmost-first**: `levels[0]` is the highest level, `currentLevelIndex + 1` is the level directly below. `[[Map]].render()` uses this to ask its `LevelPreviewCache` (the UI's `ILevelCacheManager` extends it) for the below-level preview image when `belowLevelPreview.enabled` is true. The preview render is layered *under* the current level at reduced alpha so the user can trace stairs / vertical alignments. Reset on load — the deserializer never restores this field.
